@@ -39,16 +39,6 @@ def default_catalog_df() -> pd.DataFrame:
             "url": "https://library.example.edu/record/101",
         },
         {
-            "id": "CAT-102",
-            "title": "Machine Learning Applications in Supply Chain Risk",
-            "authors": "A. Menon, K. Nair",
-            "year": 2024,
-            "source": "Local Catalog (Koha)",
-            "call_number": "658.7 MEN",
-            "abstract": "Predictive analytics and resilience modeling for emerging market supply chains.",
-            "url": "https://library.example.edu/record/102",
-        },
-        {
             "id": "IR-204",
             "title": "Bibliometric Mapping of Institutional Research Output",
             "authors": "P. Verma",
@@ -71,6 +61,7 @@ def load_local_catalog() -> pd.DataFrame:
         return df[REQUIRED_COLS].fillna("")
     return default_catalog_df()
 
+# --- 1. Search Local Catalog / Repository ---
 def search_local(df: pd.DataFrame, query: str) -> list[dict]:
     terms = [t for t in query.lower().strip().split() if len(t) > 1]
     if not terms or df.empty:
@@ -86,8 +77,70 @@ def search_local(df: pd.DataFrame, query: str) -> list[dict]:
         mask = searchable.apply(lambda text: any(t in text for t in terms))
     return df[mask].to_dict(orient="records")
 
+# --- 2. Search Scopus API ---
 @st.cache_data(ttl=600)
-def search_openalex(query: str, per_page: int = 6) -> list[dict]:
+def search_scopus(query: str, count: int = 6) -> list[dict]:
+    api_key = get_secret("SCOPUS_API_KEY")
+    if not api_key:
+        return []
+
+    inst_token = get_secret("SCOPUS_INSTTOKEN")
+    url = "https://api.elsevier.com/content/search/scopus"
+    headers = {
+        "X-ELS-APIKey": api_key,
+        "Accept": "application/json",
+    }
+    if inst_token:
+        headers["X-ELS-Insttoken"] = inst_token
+
+    params = {
+        "query": f"TITLE-ABS-KEY({query})",
+        "count": count,
+        "view": "COMPLETE" if inst_token else "STANDARD",
+    }
+
+    try:
+        resp = requests.get(url, headers=headers, params=params, timeout=12)
+        if resp.status_code == 401 or resp.status_code == 403:
+            st.warning("Scopus API authorization warning: check `SCOPUS_API_KEY` or `SCOPUS_INSTTOKEN` entitlement.")
+            return []
+        resp.raise_for_status()
+
+        entries = resp.json().get("search-results", {}).get("entry", [])
+        results = []
+        for item in entries:
+            if "error" in item:
+                continue
+            eid = item.get("eid", "")
+            cover_date = str(item.get("prism:coverDate", ""))
+            year = int(cover_date[:4]) if len(cover_date) >= 4 and cover_date[:4].isdigit() else 0
+            doi = item.get("prism:doi", "")
+            scopus_link = next(
+                (lnk.get("@href") for lnk in item.get("link", []) if lnk.get("@ref") == "scopus"),
+                f"https://doi.org/{doi}" if doi else "",
+            )
+            abstract_text = item.get("dc:description") or (
+                f"Published in {item.get('prism:publicationName', 'Scopus Indexed Source')} • "
+                f"Cited by {item.get('citedby-count', 0)}"
+            )
+            results.append({
+                "id": eid,
+                "title": item.get("dc:title") or "Untitled",
+                "authors": item.get("dc:creator") or "Unknown",
+                "year": year,
+                "source": "Scopus (Indexed Research)",
+                "call_number": f"DOI: {doi}" if doi else f"EID: {eid}",
+                "abstract": abstract_text,
+                "url": scopus_link,
+            })
+        return results
+    except Exception as e:
+        st.warning(f"Scopus search skipped: {e}")
+        return []
+
+# --- 3. Search OpenAlex API ---
+@st.cache_data(ttl=600)
+def search_openalex(query: str, per_page: int = 5) -> list[dict]:
     url = "https://api.openalex.org/works"
     params = {"search": query, "per-page": per_page}
     try:
@@ -105,7 +158,7 @@ def search_openalex(query: str, per_page: int = 6) -> list[dict]:
                 "title": work.get("title") or "Untitled",
                 "authors": authors or "Unknown",
                 "year": int(work.get("publication_year") or 0),
-                "source": "OpenAlex (Scholarly Article)",
+                "source": "OpenAlex (Open Scholarly)",
                 "call_number": "Open Access" if work.get("open_access", {}).get("is_oa") else "Online Metadata",
                 "abstract": f"Cited by {work.get('cited_by_count', 0)} works • Type: {work.get('type', 'article')}",
                 "url": work.get("doi") or work.get("id") or "",
@@ -114,6 +167,7 @@ def search_openalex(query: str, per_page: int = 6) -> list[dict]:
     except Exception:
         return []
 
+# --- 4. AI Grounded Overview ---
 def summarize_results(query: str, records: list[dict]) -> str:
     api_key = get_secret("GEMINI_API_KEY")
     if not api_key:
@@ -123,10 +177,10 @@ def summarize_results(query: str, records: list[dict]) -> str:
 
     context_lines = [
         f"[{idx}] {r['title']} | {r['authors']} ({r['year']}) | {r['source']} | {r['abstract']}"
-        for idx, r in enumerate(records[:6], start=1)
+        for idx, r in enumerate(records[:8], start=1)
     ]
     prompt = (
-        "You are an academic library discovery assistant. Summarize the most relevant findings "
+        "You are an academic library discovery assistant. Summarize the key findings "
         "for the user's query using ONLY the retrieved records below. Cite sources inline as [1], [2], etc. "
         "Never invent citations or links.\n\n"
         f"User Query: {query}\n\n"
@@ -145,26 +199,37 @@ with st.sidebar:
         all_sources = [
             "Local Catalog (Koha)",
             "Institutional Repository (DSpace)",
-            "OpenAlex (Scholarly Article)",
+            "Scopus (Indexed Research)",
+            "OpenAlex (Open Scholarly)",
         ]
         selected_sources = st.multiselect("Source", all_sources, default=all_sources)
         min_year = st.slider("Published From", 2000, 2026, 2018)
+
+        st.divider()
+        st.caption(
+            f"Scopus API: {'Connected' if get_secret('SCOPUS_API_KEY') else 'Missing Key'} | "
+            f"Gemini AI: {'Connected' if get_secret('GEMINI_API_KEY') else 'Missing Key'}"
+        )
 
 # ==========================================
 # PAGE 1: PUBLIC DISCOVERY SEARCH
 # ==========================================
 if page == "Discovery Search":
     st.title("AI Library Discovery")
-    st.caption("Unified search across Local Catalog, Institutional Repository, and OpenAlex")
+    st.caption("Unified search across Local Catalog, Institutional Repository, Scopus, and OpenAlex")
 
     query = st.text_input(
         "Search books, theses, and scholarly articles:",
-        placeholder="e.g., digital preservation metadata or supply chain risk",
+        placeholder="e.g., bibliometric network analysis or digital preservation",
     )
 
     if query:
         local_df = load_local_catalog()
-        combined = search_local(local_df, query) + search_openalex(query)
+        combined = (
+            search_local(local_df, query)
+            + search_scopus(query)
+            + search_openalex(query)
+        )
         filtered = [
             r for r in combined
             if r["source"] in selected_sources and (int(r["year"] or 0) == 0 or int(r["year"] or 0) >= min_year)
@@ -215,23 +280,14 @@ elif page == "Admin Data Refresh":
             st.session_state.admin_authenticated = False
             st.rerun()
 
-    # 1. Refresh / Clear Cache
     st.subheader("1. Refresh Data Cache")
-    st.write("Clear cached catalog records and OpenAlex API responses so new updates take effect immediately.")
     if st.button("Force Refresh & Clear Cache", type="primary"):
         st.cache_data.clear()
-        st.success("All cached catalog and API data cleared and reloaded.")
+        st.success("All cached catalog, Scopus, and OpenAlex results cleared.")
 
     st.divider()
 
-    # 2. Upload Updated Excel Catalog
     st.subheader("2. Upload Updated Catalog (`catalog.xlsx`)")
-    st.info(
-        "Note: On Streamlit Community Cloud, uploaded files update the live app immediately, "
-        "but if the container restarts after inactivity, it reverts to the `catalog.xlsx` committed in GitHub."
-    )
-
-    # Template download
     buf = io.BytesIO()
     default_catalog_df().to_excel(buf, index=False)
     st.download_button(
@@ -258,7 +314,6 @@ elif page == "Admin Data Refresh":
 
     st.divider()
 
-    # 3. Current Active Catalog Preview
     st.subheader("3. Current Active Catalog Preview")
     current_df = load_local_catalog()
     st.metric("Total Indexed Local Records", len(current_df))
